@@ -106,6 +106,117 @@ function estimateDataSize(data: unknown): number {
 }
 
 /**
+ * Extract per-branch item arrays from a task-data connections object
+ * (e.g. `run.data` or `run.inputOverride`).
+ *
+ * Regular nodes connect via the `main` connection type, but LangChain
+ * AI Agent sub-nodes (Chat Model, Output Parser, Tool, Memory, etc.)
+ * connect via special `ai_*` connection types (ai_languageModel,
+ * ai_outputParser, ai_tool, ai_memory, ai_embedding, ...) instead of
+ * `main`. A node's task data only ever populates one of these keys, so
+ * merging all of them is equivalent to "whichever one this node uses".
+ */
+function extractConnectionBranches(connections: unknown): unknown[][] {
+  const branches: unknown[][] = [];
+
+  if (!connections || typeof connections !== 'object') {
+    return branches;
+  }
+
+  for (const value of Object.values(connections as Record<string, unknown>)) {
+    if (Array.isArray(value)) {
+      for (const branch of value) {
+        branches.push(Array.isArray(branch) ? branch : []);
+      }
+    }
+  }
+
+  return branches;
+}
+
+/**
+ * Get a run's output data across `main` and any `ai_*` connection types.
+ */
+function getRunOutputData(run: any): unknown[][] {
+  return extractConnectionBranches(run?.data);
+}
+
+/**
+ * Get a run's input data (n8n stores this under `inputOverride`, keyed by
+ * connection type, mirroring the `data` field's shape).
+ */
+function getRunInputData(run: any): unknown[][] {
+  return extractConnectionBranches(run?.inputOverride);
+}
+
+/**
+ * Merge per-branch item arrays across every run of a node, aligned by
+ * branch/port index, in run order.
+ *
+ * A node's `runData` entry is an array of runs, not a single run: nodes
+ * invoked more than once within an execution (e.g. an AI Agent's Chat
+ * Model, called once to decide to call a tool and again to produce the
+ * final answer) get one array entry per invocation. Reading only
+ * `nodeData[0]` silently drops every later invocation's data - this
+ * merges branch[i] of every run into a single flat, run-ordered branch[i],
+ * so `itemsLimit` truncation still behaves like "first N items overall".
+ */
+function mergeRunsByBranch(nodeData: unknown, selector: (run: any) => unknown[][]): unknown[][] {
+  const merged: unknown[][] = [];
+
+  if (!Array.isArray(nodeData)) {
+    return merged;
+  }
+
+  for (const run of nodeData) {
+    const branches = selector(run);
+    branches.forEach((items, branchIndex) => {
+      if (!merged[branchIndex]) {
+        merged[branchIndex] = [];
+      }
+      merged[branchIndex].push(...items);
+    });
+  }
+
+  return merged;
+}
+
+/**
+ * Get output data across `main`/`ai_*` connection types AND across every
+ * run of the node (see {@link mergeRunsByBranch}).
+ */
+function getAllRunsOutputData(nodeData: unknown): unknown[][] {
+  return mergeRunsByBranch(nodeData, getRunOutputData);
+}
+
+/**
+ * Get input data (`inputOverride`) across every run of the node.
+ */
+function getAllRunsInputData(nodeData: unknown): unknown[][] {
+  return mergeRunsByBranch(nodeData, getRunInputData);
+}
+
+/**
+ * Find the error from a node's runs, if any. A node invoked multiple times
+ * only fails on one of its runs, and n8n does not necessarily record that
+ * as the first one - the last run with an error is the one that actually
+ * stopped the branch, so it wins over any earlier error.
+ */
+function getAnyRunError(nodeData: unknown): unknown {
+  if (!Array.isArray(nodeData)) {
+    return undefined;
+  }
+
+  let found: unknown;
+  for (const run of nodeData) {
+    if (run?.error) {
+      found = run.error;
+    }
+  }
+  return found;
+}
+
+/**
  * Count items in execution data
  */
 function countItems(nodeData: unknown): { input: number; output: number } {
@@ -116,15 +227,11 @@ function countItems(nodeData: unknown): { input: number; output: number } {
   }
 
   for (const run of nodeData) {
-    if (run?.data?.main) {
-      const mainData = run.data.main;
-      if (Array.isArray(mainData)) {
-        for (const output of mainData) {
-          if (Array.isArray(output)) {
-            counts.output += output.length;
-          }
-        }
-      }
+    for (const output of getRunOutputData(run)) {
+      counts.output += output.length;
+    }
+    for (const input of getRunInputData(run)) {
+      counts.input += input.length;
     }
   }
 
@@ -167,11 +274,10 @@ export function generatePreview(execution: Execution): {
     const nodeData = runData[nodeName];
     const itemCounts = countItems(nodeData);
 
-    // Extract structure from first run's first output item
+    // Extract structure from the first available output item across all runs
     let dataStructure: Record<string, unknown> = {};
     if (Array.isArray(nodeData) && nodeData.length > 0) {
-      const firstRun = nodeData[0];
-      const firstItem = firstRun?.data?.main?.[0]?.[0];
+      const firstItem = getAllRunsOutputData(nodeData)?.[0]?.[0];
       if (firstItem) {
         dataStructure = extractStructure(firstItem) as Record<string, unknown>;
       }
@@ -460,7 +566,11 @@ export function filterExecutionData(
       continue;
     }
 
-    // Get first run data
+    // Node-level metadata (executionTime) still comes from the first run;
+    // item data and error status are aggregated across every run below,
+    // since a node invoked multiple times in one execution (e.g. an AI
+    // Agent's Chat Model, called once to decide to call a tool and again
+    // to produce the final answer) produces one runData entry per call.
     const firstRun = nodeData[0];
     const itemCounts = countItems(nodeData);
     totalItems += itemCounts.output;
@@ -472,16 +582,17 @@ export function filterExecutionData(
       status: 'success',
     };
 
-    // Check for errors
-    if (firstRun.error) {
+    // Check for errors across all runs, not just the first
+    const runError = getAnyRunError(nodeData);
+    if (runError) {
       nodeResult.status = 'error';
-      nodeResult.error = extractErrorMessage(firstRun.error);
+      nodeResult.error = extractErrorMessage(runError);
     }
 
     // Handle full mode - include all data
     if (mode === 'full') {
       nodeResult.data = {
-        output: firstRun.data?.main || [],
+        output: getAllRunsOutputData(nodeData),
         metadata: {
           totalItems: itemCounts.output,
           itemsShown: itemCounts.output,
@@ -489,12 +600,14 @@ export function filterExecutionData(
         },
       };
 
-      if (includeInputData && firstRun.inputData) {
-        nodeResult.data.input = firstRun.inputData;
+      const inputData = getAllRunsInputData(nodeData);
+      if (includeInputData && inputData.length > 0) {
+        nodeResult.data.input = inputData;
       }
     } else {
-      // Summary or filtered mode - apply limits
-      const outputData = firstRun.data?.main || [];
+      // Summary or filtered mode - apply limits (flat, run-ordered across
+      // every invocation of the node)
+      const outputData = getAllRunsOutputData(nodeData);
       const { truncated, metadata } = truncateItems(outputData, itemsLimit);
 
       if (metadata.truncated) {
@@ -506,8 +619,9 @@ export function filterExecutionData(
         metadata,
       };
 
-      if (includeInputData && firstRun.inputData) {
-        nodeResult.data.input = firstRun.inputData;
+      const inputData = getAllRunsInputData(nodeData);
+      if (includeInputData && inputData.length > 0) {
+        nodeResult.data.input = inputData;
       }
     }
 
