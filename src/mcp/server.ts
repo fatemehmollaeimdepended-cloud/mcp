@@ -12,6 +12,7 @@ import type { Tool } from '@modelcontextprotocol/sdk/types.js';
 import type { ToolDefinition } from '../types';
 import { existsSync, readFileSync, promises as fs } from 'fs';
 import path from 'path';
+import { inspect } from 'util';
 import { n8nDocumentationToolsFinal } from './tools';
 import { UIAppRegistry } from './ui';
 import { SkillResourceRegistry } from './skills';
@@ -46,7 +47,15 @@ import {
   logProtocolNegotiation,
   STANDARD_PROTOCOL_VERSION
 } from '../utils/protocol-version';
-import { InstanceContext } from '../types/instance-context';
+import { InstanceContext, getInstanceScopeId } from '../types/instance-context';
+import {
+  boundToolResult,
+  queryResponseArtifact,
+  queryResponseArtifactTool,
+  readResponseArtifact,
+  responseArtifactTool,
+  serializeToolText,
+} from '../services/mcp-response-bounding';
 import type { AdditionalTool, AdditionalToolContext } from '../types/additional-tools';
 import { telemetry } from '../telemetry';
 import { EarlyErrorLogger } from '../telemetry/early-error-logger';
@@ -63,6 +72,30 @@ import { STARTUP_CHECKPOINTS } from '../telemetry/startup-checkpoints';
  */
 function escapeRegExp(input: string): string {
   return input.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Last-resort serializer for results JSON.stringify refuses (circular references,
+ * BigInt). Produces something a model can actually read instead of "[object Object]".
+ */
+function safeSerialize(value: unknown): string {
+  const seen = new WeakSet<object>();
+  try {
+    return JSON.stringify(
+      value,
+      (_key, inner) => {
+        if (typeof inner === 'bigint') return `${inner.toString()}n`;
+        if (inner && typeof inner === 'object') {
+          if (seen.has(inner as object)) return '[circular reference]';
+          seen.add(inner as object);
+        }
+        return inner;
+      },
+      2,
+    ) ?? String(value);
+  } catch {
+    return inspect(value, { depth: 4, maxArrayLength: 20, maxStringLength: 1000, breakLength: 120 });
+  }
 }
 
 interface NodeRow {
@@ -287,6 +320,8 @@ export class N8NDocumentationMCPServer {
     const builtInToolNames = new Set([
       ...n8nDocumentationToolsFinal.map(tool => tool.name),
       ...n8nManagementTools.map(tool => tool.name),
+      responseArtifactTool.name,
+      queryResponseArtifactTool.name,
     ]);
 
     for (const additionalTool of additionalTools) {
@@ -321,9 +356,15 @@ export class N8NDocumentationMCPServer {
    * same client-bug coercion and schema validation as built-ins.
    */
   private findToolSchema(name: string): { name: string; inputSchema?: any } | undefined {
-    return n8nDocumentationToolsFinal.find(t => t.name === name)
-      ?? n8nManagementTools.find(t => t.name === name)
-      ?? this.additionalToolsByName.get(name)?.tool;
+    const documentationTool = n8nDocumentationToolsFinal.find(t => t.name === name);
+    if (documentationTool) return documentationTool;
+
+    const managementTool = n8nManagementTools.find(t => t.name === name);
+    if (managementTool) return managementTool;
+
+    if (name === responseArtifactTool.name) return responseArtifactTool;
+    if (name === queryResponseArtifactTool.name) return queryResponseArtifactTool;
+    return this.additionalToolsByName.get(name)?.tool;
   }
 
   /**
@@ -817,6 +858,12 @@ export class N8NDocumentationMCPServer {
 
       // Combine documentation tools with management tools if API is configured
       let tools = [...enabledDocTools];
+      if (!disabledTools.has(responseArtifactTool.name)) {
+        tools.push(responseArtifactTool as ToolDefinition);
+      }
+      if (!disabledTools.has(queryResponseArtifactTool.name)) {
+        tools.push(queryResponseArtifactTool as ToolDefinition);
+      }
 
       // Check if n8n API tools should be available
       // 1. Environment variables (backward compatibility)
@@ -1017,7 +1064,7 @@ export class N8NDocumentationMCPServer {
         // SECURITY (GHSA-wg4g-395p-mqv3): log metadata only, not raw arg values.
         logger.debug(`Executing tool: ${name}`, summarizeToolCallArgs(processedArgs));
         const startTime = Date.now();
-        const result = await this.executeTool(name, processedArgs);
+        let result = await this.executeTool(name, processedArgs);
         const duration = Date.now() - startTime;
         logger.debug(`Tool ${name} executed successfully`);
 
@@ -1034,35 +1081,36 @@ export class N8NDocumentationMCPServer {
         this.previousTool = name;
         this.previousToolTimestamp = Date.now();
 
-        if (isAdditionalTool) {
-          // Host controls the response shape.
-          return result;
+        const owner = this.instanceContext ? getInstanceScopeId(this.instanceContext) : 'default-instance';
+        const originalResult = result;
+        result = boundToolResult(name, result, owner);
+
+        if (isAdditionalTool && result === originalResult) {
+          // Preserve a host tool's valid compact MCP response shape.
+          return this.ensureTextContent(name, result);
         }
         
         // Ensure the result is properly formatted for MCP
         let responseText: string;
         let structuredContent: any = null;
         
+        let serializationFailed = false;
         try {
           // For validation tools, check if we should use structured content
           if (name.startsWith('validate_') && typeof result === 'object' && result !== null) {
             // Clean up the result to ensure it matches the outputSchema
             const cleanResult = this.sanitizeValidationResult(result, name);
             structuredContent = cleanResult;
-            responseText = JSON.stringify(cleanResult, null, 2);
+            responseText = serializeToolText(cleanResult);
           } else {
-            responseText = typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+            responseText = typeof result === 'string' ? result : serializeToolText(result);
           }
         } catch (jsonError) {
           logger.warn(`Failed to stringify tool result for ${name}:`, jsonError);
-          responseText = String(result);
-        }
-        
-        // Validate response size (n8n might have limits)
-        if (responseText.length > 1000000) { // 1MB limit
-          logger.warn(`Tool ${name} response is very large (${responseText.length} chars), truncating`);
-          responseText = responseText.substring(0, 999000) + '\n\n[Response truncated due to size limits]';
-          structuredContent = null; // Don't use structured content for truncated responses
+          // String(result) on an object yields "[object Object]" — a payload-shaped
+          // non-payload, previously returned without isError.
+          responseText = safeSerialize(result);
+          serializationFailed = true;
         }
         
         // Build MCP response with strict schema compliance
@@ -1078,6 +1126,10 @@ export class N8NDocumentationMCPServer {
         // For tools with outputSchema, structuredContent is REQUIRED by MCP spec
         if (name.startsWith('validate_') && structuredContent !== null) {
           mcpResponse.structuredContent = structuredContent;
+        }
+
+        if (serializationFailed) {
+          mcpResponse.isError = true;
         }
 
         return mcpResponse;
@@ -1216,6 +1268,28 @@ export class N8NDocumentationMCPServer {
 
       throw new Error(`Unknown resource URI: ${uri}`);
     });
+  }
+
+  /**
+   * Guards the host-tool passthrough. A host handler returns its own MCP response
+   * shape, and nothing previously checked that each content block's `text` was a
+   * string — an object there reaches the client as "[object Object]", because that is
+   * what a JS host renders when it stringifies a non-string. Coerce it to readable
+   * JSON instead of trusting the shape.
+   */
+  private ensureTextContent(toolName: string, result: any): any {
+    if (!result || typeof result !== 'object' || !Array.isArray(result.content)) return result;
+    let repaired = false;
+    const content = result.content.map((block: any) => {
+      if (block && block.type === 'text' && typeof block.text !== 'string') {
+        repaired = true;
+        return { ...block, text: safeSerialize(block.text) };
+      }
+      return block;
+    });
+    if (!repaired) return result;
+    logger.warn(`Host tool "${toolName}" returned a non-string text content block; serialized it instead.`);
+    return { ...result, content };
   }
 
   /**
@@ -1619,6 +1693,34 @@ export class N8NDocumentationMCPServer {
   async executeTool(name: string, args: any): Promise<any> {
     // Ensure args is an object and validate it
     args = args || {};
+
+    if (name === responseArtifactTool.name) {
+      if (!args.artifactId || typeof args.artifactId !== 'string') {
+        throw new Error('artifactId is required');
+      }
+      const owner = this.instanceContext ? getInstanceScopeId(this.instanceContext) : 'default-instance';
+      return readResponseArtifact(args.artifactId, args.cursor, owner);
+    }
+
+    if (name === queryResponseArtifactTool.name) {
+      if (!args.artifactId || typeof args.artifactId !== 'string') {
+        throw new Error('artifactId is required');
+      }
+      if (typeof args.responsePath !== 'string') {
+        throw new Error('responsePath is required');
+      }
+      const owner = this.instanceContext ? getInstanceScopeId(this.instanceContext) : 'default-instance';
+      return queryResponseArtifact(
+        args.artifactId,
+        args.responsePath,
+        args.fields,
+        args.filters,
+        args.pageSize ?? 20,
+        args.cursor,
+        owner,
+        args.describe === true,
+      );
+    }
 
     // Defense in depth: This should never be reached since CallToolRequestSchema
     // handler already checks disabled tools (line 514-528), but we guard here
